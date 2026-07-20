@@ -8,12 +8,12 @@ from dotenv import load_dotenv
 
 load_dotenv()  # must run before ai_provider reads os.environ for API keys
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks, status
 from pydantic import ValidationError
 
 from ai_provider import complete, AIError
 from schemas import JobListing, ExtractRequest
-
+import jobs as jobs_module
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("job_extract")
 
@@ -134,3 +134,54 @@ def extract_job(req: ExtractRequest):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+def _extract_job_work(text: str) -> dict:
+    """
+    Synchronous worker function: does the actual AI call + validation.
+    Same logic as the existing /extract-job route, refactored so the
+    background job runner can call it. Raises on failure so run_job's
+    retry logic can catch it.
+    """
+    user_prompt = _build_user_prompt(text)
+    raw_text, usage = complete(user_prompt, SYSTEM_PROMPT)
+
+    try:
+        listing = _parse_and_validate(raw_text)
+    except (json.JSONDecodeError, ValidationError):
+        retry_prompt = (
+            user_prompt
+            + "\n\nYour previous response was not valid JSON matching the schema. "
+              "Return ONLY the JSON object, with no extra text."
+        )
+        raw_text, usage = complete(retry_prompt, SYSTEM_PROMPT)
+        listing = _parse_and_validate(raw_text)
+
+    logger.info(
+        f"feature={FEATURE_NAME}-async provider={usage.get('provider')} model={usage.get('model')} "
+        f"input_tokens={usage.get('input_tokens')} output_tokens={usage.get('output_tokens')} "
+        f"estimated_cost_usd={usage.get('estimated_cost_usd')}"
+    )
+
+    return listing.model_dump()
+
+
+@app.post("/extract-job-async", status_code=status.HTTP_202_ACCEPTED)
+def extract_job_async(req: ExtractRequest, background_tasks: BackgroundTasks):
+    """
+    Returns instantly with a job_id. The actual AI call happens in the
+    background via jobs.run_job. Poll GET /jobs/{job_id} for the result.
+    """
+    job = jobs_module.get_or_create_job(req.text)
+
+    if job.status == jobs_module.JobStatus.QUEUED:
+        background_tasks.add_task(jobs_module.run_job, job, _extract_job_work)
+
+    return {"job_id": job.job_id, "status": job.status.value}
+
+
+@app.get("/jobs/{job_id}")
+def get_job_status(job_id: str):
+    job = jobs_module.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job.to_dict()
